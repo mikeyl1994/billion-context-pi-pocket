@@ -473,6 +473,37 @@ test("Keep summaries carries the first state through another Compact and when sw
     });
 });
 
+test("Restore history hides but preserves a Keep summaries pointer until Pocket compacts again", { skip, timeout: 20_000 }, async t => {
+    const id = await h.newSession(app);
+    const conversation = await app.harness.conversation(id, h.context);
+    smallRecentWindow(t);
+    await say(app, id, "read A"); await say(app, id, "fold A");
+    await withApi(app, async api => {
+        await api(`session/${id}`, { enabled: false, offBehavior: "keep-summaries" });
+        const first = trace.native + 1;
+        assert.equal((await compact(conversation)).status, "completed");
+
+        // Restore history is the first request to observe the Keep summaries compaction.
+        await api(`session/${id}`, { offBehavior: "restore-history" });
+        await say(app, id, "continue with Restore history");
+        assert.match(textOf(trace.messages), pocketSummary(first));
+        assert.doesNotMatch(textOf(trace.messages), /SUMMARY_A:/);
+
+        await api(`session/${id}`, { enabled: true });
+        await say(app, id, "continue with Billion Context enabled");
+        assertSavedOnce("A");
+        assert.equal(saved(dataDir, id).value.blocks.length, 0);
+
+        await api(`session/${id}`, { enabled: false });
+        await say(app, id, "new notes ".repeat(100));
+        assert.equal((await compact(conversation)).status, "completed");
+        await api(`session/${id}`, { enabled: true });
+        await say(app, id, "continue after compaction in Restore history");
+        assert.match(textOf(trace.messages), pocketSummary(first + 1));
+        assert.doesNotMatch(textOf(trace.messages), /SUMMARY_A:/);
+    });
+});
+
 test("a failed Pocket compaction cannot carry saved context across a later reset", { skip, timeout: 20_000 }, async t => {
     const id = await h.newSession(app);
     const conversation = await app.harness.conversation(id, h.context);

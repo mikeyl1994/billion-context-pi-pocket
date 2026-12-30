@@ -51,7 +51,8 @@ export async function selectContext({ epochs, stateDir, sid, messages, bridge, v
         instances, legacyOrders: !before.proof && before.prefixHash ? bridge.legacyOrders(messages, source, entries) : [], incompatibleLegacy, allowLegacyReset: restoreHistory, signal,
         allocateEpoch: minimum => nextEpoch(epochs, stateDir, sid, minimum), expected: before,
         legacyHeadProved: !before.proof && !before.prefixHash && fit.aliases?.has(before.head),
-        savedAfterCompaction: !restoreHistory && savedAfterCompaction && instances.length
+        // A mode switch can hide saved context, but must not change which compaction placed it.
+        savedAfterCompaction: savedAfterCompaction && instances.length
             ? marker => savedAfterCompaction(marker, instances[0]) : undefined,
     });
     let selected = boundary.epoch === before.epoch ? source : await stateAt(stateDir, sid, boundary.epoch);
