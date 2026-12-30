@@ -354,7 +354,7 @@ export default function billionContextPiPocket(host: Host, web?: any) {
 
     /** Check the exact task receipt, not just a later summary with the same cut or an epoch change. */
     async function matchingCompaction(sid: string, marker: any, api: any, context: any, matches: (entry: any) => boolean) {
-        for await (const pending of epochs.pendingCompactions(sid, marker)) {
+        for await (const pending of epochs.pendingCompactions(sid, marker, diagnostic)) {
             let entry: any;
             // Durable passes the task runtime to the hook. A read-only commit also checks write placement atomically.
             await api.commit(async (tx: any) => {

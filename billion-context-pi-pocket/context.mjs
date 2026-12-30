@@ -230,13 +230,20 @@ export class ContextEpochStore {
             return marker;
         } catch (error) { if (error.code === 'ENOENT') return; throw error; }
     }
-    async *pendingCompactions(id, marker) {
+    async *pendingCompactions(id, marker, diagnostic) {
         const folder = this.#compactionsFolder(id);
         if (!marker.boundary || !await directory(folder, false) || !await directory(join(this.root, 'epochs'), false)) return;
         const names = (await readdir(folder)).filter(name => currentName.test(name)).sort((a, b) => Number(b.slice(0, -5)) - Number(a.slice(0, -5)));
         for (const name of names) {
-            const value = compactionPointer(JSON.parse(await boundedRead(join(folder, name), MAX_MARKER, 'pending-compaction')));
-            if (name !== `${value.taskId}.json`) throw new Error('Invalid pending compaction task');
+            let value;
+            try {
+                value = compactionPointer(JSON.parse(await boundedRead(join(folder, name), MAX_MARKER, 'pending-compaction')));
+                if (name !== `${value.taskId}.json`) throw new Error('Invalid pending compaction task');
+            } catch (error) {
+                // The journal is optional. Corrupt records cannot supply context or prevent a boundary change.
+                if (error.code !== 'ENOENT') diagnostic({ sid: String(id), reason: 'invalid-pending-compaction', file: name });
+                continue;
+            }
             if (value.epoch > marker.epoch) continue;
             const origin = value.epoch === marker.epoch ? marker : await this.#archivedMarker(id, value.epoch);
             if (origin?.boundary === value.boundary && (origin.generation ?? 0) === value.generation) yield value;

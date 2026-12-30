@@ -504,6 +504,35 @@ test("Restore history hides but preserves a Keep summaries pointer until Pocket 
     });
 });
 
+test("a malformed compaction journal does not block Restore history or hide a valid pointer", { skip, timeout: 20_000 }, async t => {
+    const id = await h.newSession(app);
+    const conversation = await app.harness.conversation(id, h.context);
+    smallRecentWindow(t);
+    await say(app, id, "read A"); await say(app, id, "fold A");
+    await withApi(app, async api => {
+        await api(`session/${id}`, { enabled: false, offBehavior: "keep-summaries" });
+        const first = trace.native + 1;
+        assert.equal((await compact(conversation)).status, "completed");
+        const contexts = join(dataDir, "billion-context-pi-pocket-runtime/contexts");
+        const marker = () => JSON.parse(readFileSync(join(contexts, `${id}.json`), "utf8"));
+        const { epoch } = marker();
+        const journal = join(contexts, "compactions", String(id));
+        // Scan these files before the valid compaction receipt.
+        writeFileSync(join(journal, `${Number.MAX_SAFE_INTEGER}.json`), "{");
+        writeFileSync(join(journal, `${Number.MAX_SAFE_INTEGER - 1}.json`), "{}");
+
+        await api(`session/${id}`, { offBehavior: "restore-history" });
+        await say(app, id, "read the Pocket summary without Billion Context");
+        assert.match(textOf(trace.messages), pocketSummary(first));
+        assert.doesNotMatch(textOf(trace.messages), /SUMMARY_A:/);
+        assert.ok(marker().epoch > epoch, "the corrupt records cannot prevent observing the new boundary");
+
+        await api(`session/${id}`, { enabled: true });
+        await say(app, id, "continue with the saved summary");
+        assertSavedOnce("A");
+    });
+});
+
 test("a failed Pocket compaction cannot carry saved context across a later reset", { skip, timeout: 20_000 }, async t => {
     const id = await h.newSession(app);
     const conversation = await app.harness.conversation(id, h.context);
