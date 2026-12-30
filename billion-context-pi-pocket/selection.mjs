@@ -8,7 +8,7 @@ const { boundedRead, directory, sameMarker } = await import(`${pathToFileURL(con
 
 const MAX_STATE = 256 * 1024 * 1024;
 export const sidecar = (root, id, epoch) => join(root, `${id}${epoch ? `.context-${epoch}` : ''}.jsonl.acp.json`);
-async function stateAt(root, id, epoch) {
+export async function stateAt(root, id, epoch) {
     if (!await directory(root, false)) return undefined;
     try { return JSON.parse(await boundedRead(sidecar(root, id, epoch), MAX_STATE, 'compression-state')); }
     catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
@@ -34,7 +34,7 @@ async function nextEpoch(epochs, stateDir, sid, minimum) {
 }
 
 /** Called with the actual after-artifact-hook request. All selection evidence is request-bounded. */
-export async function selectContext({ epochs, stateDir, sid, messages, bridge, version, signal, expected, restoreHistory = false, diagnostic = () => {} }) {
+export async function selectContext({ epochs, stateDir, sid, messages, bridge, version, signal, expected, restoreHistory = false, savedAfterCompaction, diagnostic = () => {} }) {
     const before = await epochs.read(sid);
     if (expected && !sameMarker(before, expected)) throw new Error('Context changed while preparing request; retry with current context');
     const source = await stateAt(stateDir, sid, before.epoch);
@@ -51,6 +51,8 @@ export async function selectContext({ epochs, stateDir, sid, messages, bridge, v
         instances, legacyOrders: !before.proof && before.prefixHash ? bridge.legacyOrders(messages, source, entries) : [], incompatibleLegacy, allowLegacyReset: restoreHistory, signal,
         allocateEpoch: minimum => nextEpoch(epochs, stateDir, sid, minimum), expected: before,
         legacyHeadProved: !before.proof && !before.prefixHash && fit.aliases?.has(before.head),
+        savedAfterCompaction: !restoreHistory && savedAfterCompaction && instances.length
+            ? marker => savedAfterCompaction(marker, instances[0]) : undefined,
     });
     let selected = boundary.epoch === before.epoch ? source : await stateAt(stateDir, sid, boundary.epoch);
     let derived;

@@ -12,7 +12,8 @@ const MAX_MARKER = 4096;
 export const PROOF_GRACE_MS = 24 * 60 * 60 * 1000;
 const SWEEP_BATCH = 64;
 export const digest = prefix => createHash('sha256').update(JSON.stringify(prefix)).digest('hex');
-export const sameMarker = (a, b) => ['epoch', 'head', 'prefixLength', 'prefixHash', 'proof', 'boundary', 'generation', 'replayFloor'].every(key => a[key] === b[key]);
+export const sameMarker = (a, b) => ['epoch', 'head', 'prefixLength', 'prefixHash', 'proof', 'boundary', 'generation', 'replayFloor',
+    'savedEpoch', 'savedGeneration'].every(key => a[key] === b[key]);
 // Reloaded helpers/wrappers share commit lines per chat and per store.
 const lockKey = Symbol.for('billion-context-pi-pocket.context-commits');
 const gcKey = Symbol.for('billion-context-pi-pocket.proof-sweeps');
@@ -112,7 +113,27 @@ function markerValue(value) {
     return { epoch: value.epoch, head: value.head, ...(hasProof ? { prefixLength: value.prefixLength, prefixHash: value.prefixHash } : {}),
         ...(value.generation === undefined ? {} : { generation: value.generation }),
         ...(value.replayFloor === undefined ? {} : { replayFloor: value.replayFloor }),
+        ...savedPointer(value, value.epoch - 1),
         ...(value.format === 2 ? { proof: value.proof, boundary: value.boundary } : {}) };
+}
+
+function savedPointer(value, maxEpoch) {
+    const { savedEpoch, savedGeneration } = value;
+    if (savedEpoch === undefined && savedGeneration === undefined) return {};
+    if (!Number.isSafeInteger(savedEpoch) || savedEpoch < 0 || savedEpoch > maxEpoch
+        || !Number.isSafeInteger(savedGeneration) || savedGeneration < 0) throw new Error('Invalid saved context pointer');
+    return { savedEpoch, savedGeneration };
+}
+
+function compactionPointer(value) {
+    if (value?.format !== 1 || !Number.isSafeInteger(value.epoch) || value.epoch < 0
+        || !Number.isSafeInteger(value.generation) || value.generation < 0 || !HEX.test(value.boundary)
+        || !Number.isSafeInteger(value.taskId) || value.taskId <= 0) {
+        throw new Error('Invalid pending compaction');
+    }
+    const saved = savedPointer(value, value.epoch);
+    if (saved.savedEpoch === undefined) throw new Error('Missing saved context pointer');
+    return { ...saved, epoch: value.epoch, generation: value.generation, boundary: value.boundary, taskId: value.taskId };
 }
 
 const currentName = /^[1-9][0-9]*\.json(?![\s\S])/;
@@ -200,6 +221,51 @@ export class ContextEpochStore {
             try { return await readMarker(target); }
             catch (error) { if (error.code === 'ENOENT') return { epoch: 0 }; throw error; }
         });
+    }
+    #compactionsFolder(id) { return join(dirname(this.file(id)), 'compactions', String(id)); }
+    async #archivedMarker(id, epoch) {
+        try {
+            const marker = await readMarker(join(this.root, 'epochs', `${id}.${epoch}.json`));
+            if (marker.epoch !== epoch) throw new Error('Invalid archived context epoch');
+            return marker;
+        } catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    }
+    async *pendingCompactions(id, marker) {
+        const folder = this.#compactionsFolder(id);
+        if (!marker.boundary || !await directory(folder, false) || !await directory(join(this.root, 'epochs'), false)) return;
+        const names = (await readdir(folder)).filter(name => currentName.test(name)).sort((a, b) => Number(b.slice(0, -5)) - Number(a.slice(0, -5)));
+        for (const name of names) {
+            const value = compactionPointer(JSON.parse(await boundedRead(join(folder, name), MAX_MARKER, 'pending-compaction')));
+            if (name !== `${value.taskId}.json`) throw new Error('Invalid pending compaction task');
+            if (value.epoch > marker.epoch) continue;
+            const origin = value.epoch === marker.epoch ? marker : await this.#archivedMarker(id, value.epoch);
+            if (origin?.boundary === value.boundary && (origin.generation ?? 0) === value.generation) yield value;
+        }
+    }
+    async rememberCompaction(id, expected, taskId, saved, signal) {
+        return commitLine(this.file(id), async () => {
+            const marker = await this.read(id);
+            if (marker.epoch !== expected.epoch || marker.generation !== expected.generation || marker.boundary !== expected.boundary) return;
+            const value = { format: 1, epoch: marker.epoch, generation: marker.generation ?? 0, boundary: marker.boundary,
+                ...savedPointer(saved, marker.epoch), taskId };
+            compactionPointer(value);
+            const folder = this.#compactionsFolder(id);
+            await directory(folder, true);
+            // Two tasks can start before either settles. A failed task must not overwrite a successful task's pointer.
+            await atomic(join(folder, `${taskId}.json`), JSON.stringify(value), signal);
+        });
+    }
+    /** Saved context is same-chat only. Its archived markers remain proof roots, just like other epochs. */
+    async *savedSources(id, marker) {
+        this.file(id);
+        if (marker.savedEpoch === undefined || !await directory(join(this.root, 'epochs'), false)) return;
+        while (marker.savedEpoch !== undefined) {
+            const { savedEpoch, savedGeneration } = marker;
+            const source = await this.#archivedMarker(id, savedEpoch);
+            if (!source || (source.generation ?? 0) !== savedGeneration) return;
+            yield source.epoch;
+            marker = source;
+        }
     }
     async #resolveMarker(id, resolveMarker) {
         // Acquire the file handle before letting a collector unlink its name. Read the bytes off the lock.
@@ -388,8 +454,9 @@ export class ContextEpochStore {
         if (!changed && old && instances && digest(old.instances) === digest(instances)) return previous;
         if (previous.epoch === epoch && previous.head === anchor && prefix === undefined) return previous;
         const replayFloor = changed && prefix !== undefined ? epoch : previous.replayFloor;
+        const saved = changed ? await options.savedAfterCompaction?.(previous) : previous;
         return this.#publish(id, { epoch, head: anchor, ...proof, ...(!changed && previous.generation !== undefined ? { generation: previous.generation } : {}),
-            ...(replayFloor === undefined ? {} : { replayFloor }), ...(instances ? { boundary } : {}) }, instances, options.signal);
+            ...(replayFloor === undefined ? {} : { replayFloor }), ...(instances ? { boundary } : {}), ...savedPointer(saved ?? {}, epoch - 1) }, instances, options.signal);
     }
     /** A proven derived state selects a fresh epoch but retains its native boundary witness. */
     async repair(id, epoch, prefix, instances, signal, expected) {
@@ -400,6 +467,6 @@ export class ContextEpochStore {
         if (expected && !sameMarker(previous, expected)) throw new Error('Context changed during repair; retry required');
         if (!Number.isSafeInteger(epoch) || epoch <= previous.epoch || !previous.boundary) throw new Error('Invalid context repair epoch');
         return this.#publish(id, { epoch, head: previous.head, boundary: previous.boundary, prefixLength: prefix.length, prefixHash: digest(prefix),
-            ...(previous.replayFloor === undefined ? {} : { replayFloor: previous.replayFloor }) }, multiset(instances), signal);
+            ...(previous.replayFloor === undefined ? {} : { replayFloor: previous.replayFloor }), ...savedPointer(previous, epoch - 1) }, multiset(instances), signal);
     }
 }

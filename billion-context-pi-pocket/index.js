@@ -12,7 +12,7 @@ const MODES = [
 ];
 const MODE_TEXT = {
     'restore-history': 'Pi sees the original messages again, and Pocket’s own compaction settings apply.',
-    'keep-summaries': 'Existing summaries stay. No new compression. Pi can still open the originals.',
+    'keep-summaries': 'Existing summaries stay. Billion context makes no new summaries. Pocket compacts when the context is full or you use Compact.'
 };
 
 export const bytes = (value) => Number.isFinite(value) ? `${(value / 1024 / 1024).toFixed(1)} MB` : 'a few MB';

@@ -20,6 +20,9 @@ let app: any;
 let dataDir: string;
 let entry: string;
 const trace = { messages: [] as readonly any[], requests: 0, native: 0 };
+let failSummary = false;
+let overflowNext = false;
+let holdSummary: Promise<void> | undefined;
 const textOf = (messages: readonly any[]) => messages.map((message) => JSON.stringify(message.content)).join("\n");
 const lock = JSON.parse(readFileSync(join(repo, FILES, "runtime-lock.json"), "utf8"));
 const pin = lock.releases.find((value: any) => value.version === lock.current);
@@ -28,14 +31,20 @@ const assetUrl = redirectHost ? `https://${redirectHost}/fixture.tgz?signature=t
 const pinLabel = redirectHost ? `${baseVersion} + speed fix (vitalNohj fork)` : pin.version;
 
 function scriptedModel() {
-    return h.scriptedModel((request: any) => {
+    return h.scriptedModel(async (request: any) => {
         trace.requests += 1;
         trace.messages = request.messages;
-        if (JSON.stringify(request).includes("context summarization assistant")) {
-            trace.native += 1;
-            return faux.fauxAssistantMessage([faux.fauxText("POCKET_NATIVE_SUMMARY: the earlier diagnostics were summarized by normal Pocket compaction.")]);
+        if (textOf(request.messages.filter((message: any) => message.role === "system")).includes("context summarization assistant")) {
+            const number = ++trace.native;
+            if (failSummary) return faux.fauxAssistantMessage([], { stopReason: "length" });
+            if (holdSummary) await holdSummary;
+            return faux.fauxAssistantMessage([faux.fauxText(`POCKET_NATIVE_SUMMARY_${number}: the earlier diagnostics were summarized by normal Pocket compaction.`)]);
         }
         const { role, text } = h.lastText(request);
+        if (overflowNext && role === "user" && text.includes("trigger overflow")) {
+            overflowNext = false;
+            return faux.fauxAssistantMessage([], { stopReason: "error", errorMessage: "prompt is too long: maximum context length exceeded" });
+        }
         const call = (name: string, args: any) => faux.fauxAssistantMessage([faux.fauxToolCall(name, args)], { stopReason: "toolUse" });
         if (role === "user" && text.includes("force-compress")) {
             return call("compress", { content: [{ startId: "m00001", endId: "m00001", summary: "MUST_NOT_CREATE_A_NEW_BLOCK" }] });
@@ -368,6 +377,175 @@ test("normal Pocket compaction while Off starts a new ACP epoch without reviving
         assert.match(textOf(trace.messages), /SUMMARY_B/);
         assert.doesNotMatch(textOf(trace.messages), /OLD_LOG_B/);
         assert.equal(saved(dataDir, fork.id).value.blocks.length, 1);
+    });
+});
+
+async function compact(conversation: any) {
+    const receipt = await app.harness.waitForTask(await conversation.compact(undefined, h.context), h.context);
+    const outcome = receipt.state.outcome;
+    if (outcome.status === "completed" && outcome.result.submissionId) {
+        await (await app.harness.submission(outcome.result.submissionId, h.context)).wait(h.context);
+    }
+    return outcome;
+}
+
+const pocketSummary = (number: number) => new RegExp(`POCKET_NATIVE_SUMMARY_${number}:`);
+const compactionsIn = async (conversation: any) =>
+    (await conversation.context(h.context)).entries.filter((entry: any) => entry.kind === "pi.compaction");
+const assertSavedOnce = (letter: "A" | "B") => assert.equal(
+    (textOf(trace.messages).match(new RegExp(`SUMMARY_${letter}:`, "g")) ?? []).length, 1,
+    "the old active summary is sent exactly once",
+);
+
+/** Pi Pocket 0.27 uses model overrides from Pi's settings, not from the Durable conversation. */
+function smallRecentWindow(t: { after: (fn: () => void) => void }, reserveTokens = 2_000) {
+    const settings = app.settings;
+    const getSettings = settings.getSettings;
+    settings.getSettings = () => ({ ...getSettings.call(settings), compaction: {
+        modelOverrides: { "faux/faux-1": { keepRecentTokens: 50, reserveTokens } },
+    } });
+    t.after(() => { settings.getSettings = getSettings; });
+}
+
+for (const reason of ["manual", "threshold", "overflow"]) {
+    test(`Keep summaries lets Pocket compact for ${reason} and retains the saved context`, { skip, timeout: 20_000 }, async t => {
+        const id = await h.newSession(app);
+        await say(app, id, "read A"); await say(app, id, "fold A");
+        const original = saved(dataDir, id);
+        const conversation = await app.harness.conversation(id, h.context);
+        const window = app.models.getModel("faux", "faux-1").contextWindow;
+        smallRecentWindow(t, reason === "threshold" ? window - 1_000 : undefined);
+        await withApi(app, async (api) => {
+            await api(`session/${id}`, { enabled: false, offBehavior: "keep-summaries" });
+            const before = trace.native;
+            if (reason === "manual") {
+                const result = await compact(conversation);
+                assert.equal(result.status, "completed");
+                assert.ok(result.result.entryId || result.result.submissionId, "Compact must place a Pocket summary");
+                await say(app, id, "continue after Compact");
+            } else {
+                try {
+                    overflowNext = reason === "overflow";
+                    await say(app, id, reason === "overflow" ? "trigger overflow" : "threshold input ".repeat(400));
+                } finally { overflowNext = false; }
+            }
+            const entries = await compactionsIn(conversation);
+            assert.equal(entries.length, 1, `${reason} must place a Pocket summary`);
+            assert.equal(entries[0].data.reason, reason);
+            assert.equal(trace.native, before + 1);
+            assert.match(textOf(trace.messages), pocketSummary(before + 1));
+            assertSavedOnce("A");
+            assert.ok(saved(dataDir, id).epoch > original.epoch, "Pocket's summary starts a new epoch");
+            assert.equal(saved(dataDir, id).value.blocks.length, 0, "carried summaries are not engine blocks");
+        });
+    });
+}
+
+test("Keep summaries carries the first state through another Compact and when switched back on", { skip, timeout: 20_000 }, async t => {
+    const id = await h.newSession(app);
+    const conversation = await app.harness.conversation(id, h.context);
+    smallRecentWindow(t);
+    await say(app, id, "read A"); await say(app, id, "fold A");
+    await withApi(app, async (api) => {
+        await api(`session/${id}`, { enabled: false, offBehavior: "keep-summaries" });
+        const first = trace.native + 1;
+        assert.equal((await compact(conversation)).status, "completed");
+        await say(app, id, "more diagnostics ".repeat(200));
+        assert.match(textOf(trace.messages), pocketSummary(first));
+        assertSavedOnce("A");
+        assert.equal((await compact(conversation)).status, "completed");
+        // Re-enable without first observing the second summary in a paused request.
+        await api(`session/${id}`, { enabled: true });
+        await say(app, id, "continue with Billion Context on");
+        assert.match(textOf(trace.messages), pocketSummary(first + 1));
+        assertSavedOnce("A");
+        assert.doesNotMatch(textOf(trace.messages), /paused for this chat/);
+        assert.equal(saved(dataDir, id).value.blocks.length, 0);
+        await say(app, id, "read B"); await say(app, id, "fold B");
+        assertSavedOnce("A");
+        assert.match(textOf(trace.messages), /SUMMARY_B:/);
+        assert.equal(saved(dataDir, id).value.blocks.length, 1);
+        await api(`session/${id}`, { enabled: false, offBehavior: "restore-history" });
+        await say(app, id, "continue without Billion Context summaries");
+        assert.match(textOf(trace.messages), pocketSummary(first + 1));
+        assert.doesNotMatch(textOf(trace.messages.filter(message => message.role === "system")), /SUMMARY_A:|SUMMARY_B:/);
+        assert.match(textOf(trace.messages), /OLD_LOG_B/, "Restore history sends the raw retained messages");
+    });
+});
+
+test("a failed Pocket compaction cannot carry saved context across a later reset", { skip, timeout: 20_000 }, async t => {
+    const id = await h.newSession(app);
+    const conversation = await app.harness.conversation(id, h.context);
+    smallRecentWindow(t);
+    await say(app, id, "read A"); await say(app, id, "fold A");
+    const { epoch } = saved(dataDir, id);
+    await withApi(app, async (api) => {
+        await api(`session/${id}`, { enabled: false, offBehavior: "keep-summaries" });
+        const before = trace.native;
+        failSummary = true;
+        try { assert.equal((await compact(conversation)).status, "failed"); }
+        finally { failSummary = false; }
+        assert.equal(trace.native, before + 1, "Pocket tried to write a summary");
+        assert.equal((await compactionsIn(conversation)).length, 0);
+        await say(app, id, "continue after the failed summary");
+        assert.equal(saved(dataDir, id).epoch, epoch);
+        assert.match(textOf(trace.messages.filter(message => message.role === "system")), /SUMMARY_A:/);
+        await conversation.reset(undefined, h.context);
+        await say(app, id, "continue in new context");
+        assert.ok(saved(dataDir, id).epoch > epoch);
+        assert.doesNotMatch(textOf(trace.messages), /SUMMARY_A:/);
+    });
+});
+
+test("an overlapping failed Compact cannot replace the pointer of the successful Compact", { skip, timeout: 20_000 }, async t => {
+    const id = await h.newSession(app);
+    const conversation = await app.harness.conversation(id, h.context);
+    smallRecentWindow(t);
+    await say(app, id, "read A"); await say(app, id, "fold A");
+    await withApi(app, async api => {
+        await api(`session/${id}`, { enabled: false, offBehavior: "keep-summaries" });
+        const first = trace.native + 1;
+        const gate = Promise.withResolvers<void>();
+        holdSummary = gate.promise;
+        const success = compact(conversation);
+        try {
+            await h.until(() => trace.native === first, "the first compaction starts summarizing");
+            failSummary = true;
+            assert.equal((await compact(conversation)).status, "failed");
+        } finally {
+            failSummary = false;
+            holdSummary = undefined;
+            gate.resolve();
+            await success;
+        }
+        assert.equal((await success).status, "completed");
+        await say(app, id, "continue after the overlap");
+        assert.match(textOf(trace.messages), pocketSummary(first));
+        assertSavedOnce("A");
+    });
+});
+
+test("a fork and Undo before the fold cannot see summaries carried by the later Pocket compaction", { skip, timeout: 20_000 }, async t => {
+    const id = await h.newSession(app);
+    const conversation = await app.harness.conversation(id, h.context);
+    smallRecentWindow(t);
+    await say(app, id, "read A");
+    const beforeFold = (await conversation.entries({}, 1, undefined, h.context)).items[0].id;
+    await say(app, id, "fold A");
+    const fold = (await conversation.context(h.context)).entries.findLast((entry: any) => entry.kind === "pi.user").id;
+    await withApi(app, async (api) => {
+        await api(`session/${id}`, { enabled: false, offBehavior: "keep-summaries" });
+        const number = trace.native + 1;
+        assert.equal((await compact(conversation)).status, "completed");
+        assert.match(textOf((await compactionsIn(conversation))[0].model), pocketSummary(number));
+
+        const fork = await conversation.fork(beforeFold, { ownership: { kind: "ownerless" } }, h.context);
+        await (await fork.submit({ type: "input", content: [{ type: "text", text: "continue the earlier branch" }] }, h.context)).wait(h.context);
+        assert.doesNotMatch(textOf(trace.messages), /POCKET_NATIVE_SUMMARY|SUMMARY_A:/);
+
+        const { id: undone } = await app.commands.undo(id, h.owner(app), { entryId: Number(fold) });
+        await say(app, undone, "continue from before the fold");
+        assert.doesNotMatch(textOf(trace.messages), /POCKET_NATIVE_SUMMARY|SUMMARY_A:/);
     });
 });
 

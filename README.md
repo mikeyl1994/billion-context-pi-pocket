@@ -57,13 +57,19 @@ When switched off, choose:
 | Off behavior | What happens |
 | --- | --- |
 | **Restore original history** | Stop using BCP's transformed view. Pocket receives the normal original history and follows its own compaction settings. This does not force an immediate summary or turn on compaction if you disabled it. |
-| **Keep summaries** | Keep existing BCP summaries visible, but stop new compression. The agent can still retrieve existing context. |
+| **Keep summaries** | Keep existing BCP summaries visible. BCP makes no new summaries. Pocket compacts when the context is full or you use **Compact**, subject to Pocket's own compaction settings. |
 
 The extension default is **Restore original history**. Change the default in the extension's Pocket settings. Each chat can override it, or select **Default** again. Turning a chat on/off alone does not create a hidden override.
 
-If Pocket compacts the chat while BCP is off, turning BCP back on starts tracking the **current Pocket summary and retained history**. Pocket’s **New context** action also starts fresh tracking, even if you use the same opening message again. Neither operation revives the previous context’s compressed view. Old ACP files remain in the same state directory; the new tracking epoch uses a separate filename there. Old block IDs belong to their original tracking epoch.
+If Pocket compacts the chat while BCP is off, turning BCP back on starts tracking the **current Pocket summary and retained history**.
+With **Keep summaries**, the earlier active BCP summaries stay in the prompt as read-only context, even after you turn BCP back on.
+Those summaries do not become compression blocks in the new context, so BCP tools cannot look them up by their old block IDs.
+**Restore original history** does not include these saved summaries.
+Pocket’s **New context** action starts fresh tracking, even if you use the same opening message again.
+Old ACP files remain in the same state directory; the new tracking epoch uses a separate filename there.
 
-While BCP is on, it continues to decline Pocket's native compaction, including manual `/compact`. Switch the chat off with Restore original history if you want normal Pocket compaction instead.
+While BCP is on, it continues to decline Pocket's native compaction, including manual `/compact`.
+Both off modes let Pocket compact normally.
 
 If the program is missing or damaged, you can still switch the chat off and choose Restore original history. Recovery must not trap you behind a disabled switch.
 
