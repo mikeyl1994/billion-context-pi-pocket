@@ -2,8 +2,10 @@
  * a clean checkout obtains the exact verified release archive once as test data before installing fetch counters. */
 import { pinArchiveCache } from "./env.ts";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import fs from "node:fs/promises";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { after, test } from "node:test";
@@ -529,6 +531,44 @@ test("a malformed compaction journal does not block Restore history or hide a va
 
         await api(`session/${id}`, { enabled: true });
         await say(app, id, "continue with the saved summary");
+        assertSavedOnce("A");
+    });
+});
+
+test("a temporary compaction journal read failure leaves the boundary eligible for retry", { skip, timeout: 20_000 }, async t => {
+    const id = await h.newSession(app);
+    const conversation = await app.harness.conversation(id, h.context);
+    smallRecentWindow(t);
+    await say(app, id, "read A"); await say(app, id, "fold A");
+    await withApi(app, async api => {
+        await api(`session/${id}`, { enabled: false, offBehavior: "keep-summaries" });
+        const first = trace.native + 1;
+        assert.equal((await compact(conversation)).status, "completed");
+        const contexts = join(dataDir, "billion-context-pi-pocket-runtime/contexts");
+        const marker = join(contexts, `${id}.json`);
+        const before = readFileSync(marker, "utf8");
+        const journal = join(contexts, "compactions", String(id));
+        const [name, ...other] = readdirSync(journal);
+        assert.ok(name && other.length === 0, "the successful compaction recorded one pointer");
+        const target = join(journal, name);
+
+        const open = fs.open;
+        let tried = false;
+        const mocked = t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+            if (args[0] === target) {
+                tried = true;
+                throw Object.assign(new Error("Temporary journal read failure"), { code: "EMFILE" });
+            }
+            return open(...args);
+        });
+        syncBuiltinESMExports();
+        try { await say(app, id, "continue while the journal is temporarily unreadable"); }
+        finally { mocked.mock.restore(); syncBuiltinESMExports(); }
+        assert.ok(tried);
+        assert.equal(readFileSync(marker, "utf8"), before, "a read error must not publish a boundary without the pointer");
+
+        await say(app, id, "continue after the journal can be read");
+        assert.match(textOf(trace.messages), pocketSummary(first));
         assertSavedOnce("A");
     });
 });

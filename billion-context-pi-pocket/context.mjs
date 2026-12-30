@@ -240,8 +240,11 @@ export class ContextEpochStore {
                 value = compactionPointer(JSON.parse(await boundedRead(join(folder, name), MAX_MARKER, 'pending-compaction')));
                 if (name !== `${value.taskId}.json`) throw new Error('Invalid pending compaction task');
             } catch (error) {
-                // The journal is optional. Corrupt records cannot supply context or prevent a boundary change.
-                if (error.code !== 'ENOENT') diagnostic({ sid: String(id), reason: 'invalid-pending-compaction', file: name });
+                if (error.code === 'ENOENT') continue;
+                // I/O failures must leave the boundary unchanged so a later request can retry the lookup.
+                if (error.code !== undefined) throw error;
+                // An invalid record cannot supply context, but it must not hide other receipts.
+                diagnostic({ sid: String(id), reason: 'invalid-pending-compaction', file: name });
                 continue;
             }
             if (value.epoch > marker.epoch) continue;
