@@ -132,8 +132,12 @@ function compactionPointer(value) {
         throw new Error('Invalid pending compaction');
     }
     const saved = savedPointer(value, value.epoch);
-    if (saved.savedEpoch === undefined) throw new Error('Missing saved context pointer');
-    return { ...saved, epoch: value.epoch, generation: value.generation, boundary: value.boundary, taskId: value.taskId };
+    const { previousEntryId } = value;
+    if (previousEntryId !== undefined) {
+        if (!Number.isSafeInteger(previousEntryId) || previousEntryId <= 0 || saved.savedEpoch !== undefined) throw new Error('Invalid previous compaction');
+    } else if (saved.savedEpoch === undefined) throw new Error('Missing saved context pointer');
+    return { ...saved, ...(previousEntryId === undefined ? {} : { previousEntryId }), epoch: value.epoch,
+        generation: value.generation, boundary: value.boundary, taskId: value.taskId };
 }
 
 const currentName = /^[1-9][0-9]*\.json(?![\s\S])/;
@@ -256,13 +260,12 @@ export class ContextEpochStore {
         return commitLine(this.file(id), async () => {
             const marker = await this.read(id);
             if (marker.epoch !== expected.epoch || marker.generation !== expected.generation || marker.boundary !== expected.boundary) return;
-            const value = { format: 1, epoch: marker.epoch, generation: marker.generation ?? 0, boundary: marker.boundary,
-                ...savedPointer(saved, marker.epoch), taskId };
-            compactionPointer(value);
+            const value = compactionPointer({ format: 1, epoch: marker.epoch, generation: marker.generation ?? 0, boundary: marker.boundary,
+                ...savedPointer(saved, marker.epoch), previousEntryId: saved.previousEntryId, taskId });
             const folder = this.#compactionsFolder(id);
             await directory(folder, true);
             // Two tasks can start before either settles. A failed task must not overwrite a successful task's pointer.
-            await atomic(join(folder, `${taskId}.json`), JSON.stringify(value), signal);
+            await atomic(join(folder, `${taskId}.json`), JSON.stringify({ format: 1, ...value }), signal);
         });
     }
     /** Saved context is same-chat only. Its archived markers remain proof roots, just like other epochs. */

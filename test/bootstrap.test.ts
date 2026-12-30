@@ -8,7 +8,7 @@ import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { after, test } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import { repo, ENTRY, FILES, dropInFolder, legacyRuntimeVersion } from "./fixtures.ts";
 import { pinnedTestArchive } from "./pinned-archive.mjs";
 import { runtimeRelease } from "../billion-context-pi-pocket/runtime.mjs";
@@ -400,13 +400,36 @@ const assertSavedOnce = (letter: "A" | "B") => assert.equal(
 );
 
 /** Pi Pocket 0.27 uses model overrides from Pi's settings, not from the Durable conversation. */
-function smallRecentWindow(t: { after: (fn: () => void) => void }, reserveTokens = 2_000) {
+function smallRecentWindow(t: TestContext, reserveTokens = 2_000, keepRecentTokens = 50) {
     const settings = app.settings;
     const getSettings = settings.getSettings;
     settings.getSettings = () => ({ ...getSettings.call(settings), compaction: {
-        modelOverrides: { "faux/faux-1": { keepRecentTokens: 50, reserveTokens } },
+        modelOverrides: { "faux/faux-1": { keepRecentTokens, reserveTokens } },
     } });
     t.after(() => { settings.getSettings = getSettings; });
+    return (tokens: number) => { keepRecentTokens = tokens; };
+}
+
+function unreadableReceipt(t: TestContext, id: number) {
+    const folder = join(dataDir, "billion-context-pi-pocket-runtime/contexts/compactions", String(id));
+    const [name, ...other] = readdirSync(folder);
+    assert.ok(name && other.length === 0, "the successful compaction recorded one pointer");
+    const target = join(folder, name);
+    const open = fs.open;
+    let tried = false;
+    const mocked = t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+        if (args[0] === target) {
+            tried = true;
+            throw Object.assign(new Error("Temporary journal read failure"), { code: "EMFILE" });
+        }
+        return open(...args);
+    });
+    syncBuiltinESMExports();
+    return () => {
+        mocked.mock.restore();
+        syncBuiltinESMExports();
+        return tried;
+    };
 }
 
 for (const reason of ["manual", "threshold", "overflow"]) {
@@ -547,23 +570,10 @@ test("a temporary compaction journal read failure leaves the boundary eligible f
         const contexts = join(dataDir, "billion-context-pi-pocket-runtime/contexts");
         const marker = join(contexts, `${id}.json`);
         const before = readFileSync(marker, "utf8");
-        const journal = join(contexts, "compactions", String(id));
-        const [name, ...other] = readdirSync(journal);
-        assert.ok(name && other.length === 0, "the successful compaction recorded one pointer");
-        const target = join(journal, name);
-
-        const open = fs.open;
-        let tried = false;
-        const mocked = t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
-            if (args[0] === target) {
-                tried = true;
-                throw Object.assign(new Error("Temporary journal read failure"), { code: "EMFILE" });
-            }
-            return open(...args);
-        });
-        syncBuiltinESMExports();
+        const restore = unreadableReceipt(t, id);
+        let tried;
         try { await say(app, id, "continue while the journal is temporarily unreadable"); }
-        finally { mocked.mock.restore(); syncBuiltinESMExports(); }
+        finally { tried = restore(); }
         assert.ok(tried);
         assert.equal(readFileSync(marker, "utf8"), before, "a read error must not publish a boundary without the pointer");
 
@@ -572,6 +582,34 @@ test("a temporary compaction journal read failure leaves the boundary eligible f
         assertSavedOnce("A");
     });
 });
+
+for (const firstMode of ["keep-summaries", "restore-history"]) {
+    test(`successive Pocket compactions preserve only context from ${firstMode}`, { skip, timeout: 20_000 }, async t => {
+        const id = await h.newSession(app);
+        const conversation = await app.harness.conversation(id, h.context);
+        const keepRecent = smallRecentWindow(t, undefined, 250);
+        await say(app, id, "read A"); await say(app, id, "fold A");
+        for (let step = 0; step < 4; step++) await say(app, id, `Note ${step}: ` + "More details. ".repeat(16));
+        await withApi(app, async api => {
+            await api(`session/${id}`, { enabled: false, offBehavior: firstMode });
+            const first = trace.native + 1;
+            assert.equal((await compact(conversation)).status, "completed");
+            assert.match(textOf((await compactionsIn(conversation))[0].model), pocketSummary(first));
+            // Change only Pocket's cut so it can place another summary without a generation in between.
+            keepRecent(50);
+            await api(`session/${id}`, { offBehavior: "keep-summaries" });
+            const restore = firstMode === "keep-summaries" ? unreadableReceipt(t, id) : undefined;
+            try { assert.equal((await compact(conversation)).status, "completed"); }
+            finally { restore?.(); }
+            assert.match(textOf((await compactionsIn(conversation))[0].model), pocketSummary(first + 1));
+
+            await say(app, id, "continue after the two compactions");
+            assert.match(textOf(trace.messages), pocketSummary(first + 1));
+            if (firstMode === "keep-summaries") assertSavedOnce("A");
+            else assert.doesNotMatch(textOf(trace.messages), /SUMMARY_A:/);
+        });
+    });
+}
 
 test("a failed Pocket compaction cannot carry saved context across a later reset", { skip, timeout: 20_000 }, async t => {
     const id = await h.newSession(app);

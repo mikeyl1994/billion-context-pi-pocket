@@ -354,6 +354,8 @@ export default function billionContextPiPocket(host: Host, web?: any) {
 
     /** Check the exact task receipt, not just a later summary with the same cut or an epoch change. */
     async function matchingCompaction(sid: string, marker: any, api: any, context: any, matches: (entry: any) => boolean) {
+        const receipts = new Map<number, any>();
+        let requiredEntryId: number | undefined;
         for await (const pending of epochs.pendingCompactions(sid, marker, diagnostic)) {
             let entry: any;
             // Durable passes the task runtime to the hook. A read-only commit also checks write placement atomically.
@@ -371,7 +373,17 @@ export default function billionContextPiPocket(host: Host, web?: any) {
                 }
                 if (placed !== undefined) entry = await tx.entry(placed);
             }, context);
-            if (entry?.kind === "pi.compaction" && entry.conversationId === api.conversationId && matches(entry)) return pending;
+            if (entry?.kind !== "pi.compaction" || entry.conversationId !== api.conversationId) continue;
+            // A linked receipt may depend only on a summary placed before its own.
+            if (pending.previousEntryId !== undefined && pending.previousEntryId >= entry.id) continue;
+            receipts.set(entry.id, pending);
+            if (requiredEntryId === undefined && matches(entry)) requiredEntryId = entry.id;
+            while (requiredEntryId !== undefined) {
+                const receipt = receipts.get(requiredEntryId);
+                if (!receipt) break;
+                if (receipt.previousEntryId === undefined) return receipt;
+                requiredEntryId = receipt.previousEntryId;
+            }
         }
     }
     async function saveBeforeCompaction(request: any, api: any, context: any) {
@@ -391,11 +403,14 @@ export default function billionContextPiPocket(host: Host, web?: any) {
         }
         let saved = active ? { savedEpoch: marker.epoch, savedGeneration: marker.generation ?? 0 } : marker;
         if (!await epochs.fits(sid, marker, bridgeModule.contextInstances(view.messages))) {
-            // If no request observed the previous successful compaction, bind to its placed head instead.
+            // If no request observed the previous compaction, link its exact head and verify its receipt later.
+            // Pocket can compact without waiting for a read of the earlier journal record.
             if (view.head?.kind !== "pi.compaction") return;
-            saved = await matchingCompaction(sid, marker, api, context, entry => entry.id === view.head.id);
+            saved = { previousEntryId: view.head.id };
         }
-        if (saved?.savedEpoch !== undefined) await epochs.rememberCompaction(sid, marker, api.taskId, saved, context.abortSignal);
+        if (saved.savedEpoch !== undefined || saved.previousEntryId !== undefined) {
+            await epochs.rememberCompaction(sid, marker, api.taskId, saved, context.abortSignal);
+        }
     }
     const tools = contract.tools.map((tool: any) => Object.assign(defineTool({
         name: tool.name, description: tool.description, parameters: tool.parameters,
