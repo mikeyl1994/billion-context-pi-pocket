@@ -54,6 +54,7 @@ export const importPiState = bridgeModule.importPiState;
 type OffBehavior = "keep-summaries" | "restore-history";
 type Host = {
     dataDir: string;
+    leaveOutOfSubagents?(extension: string, when: () => boolean): () => void;
     notice(level: "info" | "warning" | "error", message: string, conversationId?: ConversationId): void;
     registerPiSessionCompanion?(companion: {
         suffix: string;
@@ -528,14 +529,21 @@ export default function billionContextPiPocket(host: Host, web?: any) {
 
     if (web) {
         if (typeof web.conversationRoute !== "function" || typeof web.settings !== "function") throw new Error("Billion context requires Pi Pocket 0.27.0 or newer");
-        web.settings([
+        const fields = [
             { name: "offBehavior", label: "Default behavior when switched off", type: "choice",
                 default: settings.offBehavior ?? "restore-history", description: "Each chat can override this. While Billion context is off, Pocket manages compaction and Billion context makes no new summaries.",
                 choices: [{ value: "restore-history", label: "Restore original history — use Pocket compaction" }, { value: "keep-summaries", label: "Keep existing summaries — use Pocket compaction" }] },
             { name: "contextRetention", label: "Context kept before compressing", type: "choice", default: "standard",
                 description: "Higher levels keep more chat history, which makes requests larger and more costly.",
                 choices: [{ value: "standard", label: "Standard" }, { value: "more", label: "More" }, { value: "most", label: "Most" }] },
-        ]);
+        ];
+        if (typeof host.leaveOutOfSubagents === "function") {
+            fields.push({ name: "subagents", label: "Use in subagents", type: "choice", default: "on",
+                description: "Applies to new subagents. When off, they use Pocket's own compaction. Linked sessions are not subagents.",
+                choices: [{ value: "on", label: "On" }, { value: "off", label: "Off" }] });
+            web.onDispose(host.leaveOutOfSubagents(extensionName, () => web.setting("subagents") === "off"));
+        }
+        web.settings(fields);
         web.client("billion-context-pi-pocket");
         const changed = () => web.send("changed", {});
         web.onSettings?.(changed);

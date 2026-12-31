@@ -347,6 +347,40 @@ test("settings: the state folder and extension name are configurable", { skip },
     assert.equal(existsSync(join(folder, "bcp")), false, "loading the installer does not create or rewrite ACP state");
 });
 
+test("the subagent rule follows the configured extension name and is removed on disposal", { skip }, async () => {
+    const folder = mkdtempSync(join(testHome, "subagents-"));
+    symlinkSync(join(pocketDir!, "node_modules"), join(folder, "node_modules"), "dir");
+    const file = dropInFolder(folder, { extensionName: "bcp-adapter" }, true, LEGACY_SETTINGS);
+    const configured = await import(pathToFileURL(file).href);
+    const rules = new Map<string, () => boolean>();
+    const disposals: (() => void)[] = [];
+    let fields: any[] = [];
+    let value = "on";
+    const web = {
+        settings(items: any[]) { fields = items; }, setting: (key: string) => key === "subagents" ? value : undefined,
+        client() {}, route() {}, conversationRoute() {}, onDispose(cleanup: () => void) { disposals.push(cleanup); },
+    };
+    const host = { dataDir: folder, notice() {} };
+    configured.default(host, web);
+    assert.deepEqual(fields.map(field => field.name), ["offBehavior", "contextRetention"], "an older Pocket has no subagent choice");
+    configured.default({ ...host, leaveOutOfSubagents(name: string, when: () => boolean) {
+        rules.set(name, when);
+        return () => rules.delete(name);
+    } }, web);
+    const field = fields.find(item => item.name === "subagents");
+    assert.equal(field?.label, "Use in subagents");
+    assert.equal(field.type, "choice");
+    assert.equal(field.default, "on");
+    assert.deepEqual(field.choices, [{ value: "on", label: "On" }, { value: "off", label: "Off" }]);
+    assert.equal(rules.get("bcp-adapter")?.(), false);
+    value = "off";
+    assert.equal(rules.get("bcp-adapter")?.(), true);
+    value = "on";
+    assert.equal(rules.get("bcp-adapter")?.(), false);
+    for (const dispose of disposals) dispose();
+    assert.equal(rules.size, 0);
+});
+
 test("Pocket retention changes lean guidance and the engine growth step on the next request", { skip }, async () => {
     const { newSession, owner, say, work } = h;
     const module = ADAPTER.slice(0, -3);
