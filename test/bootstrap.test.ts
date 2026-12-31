@@ -401,7 +401,7 @@ const assertSavedOnce = (letter: "A" | "B") => assert.equal(
     "the old active summary is sent exactly once",
 );
 
-/** Pi Pocket 0.27 uses model overrides from Pi's settings, not from the Durable conversation. */
+/** Pi Pocket 0.27 reads model overrides here. Keep the fixture in this read so reloads cannot discard it. */
 function smallRecentWindow(t: TestContext, reserveTokens = 2_000, keepRecentTokens = 50) {
     const settings = app.settings;
     const getSettings = settings.getSettings;
@@ -972,13 +972,12 @@ test("continuing Pi without an installed program does not download code or creat
     });
 });
 
-test("switching Off allows automatic Pocket compaction and re-enable does not reload the old ACP epoch", { skip, timeout: 30_000 }, async () => {
-    // The faux model has a 128k context window. This real policy puts the automatic threshold near 1k tokens.
-    app.settings.applyOverrides({ compaction: { enabled: true, keepRecentTokens: 50, backgroundTokens: 0,
-        modelOverrides: { "faux/faux-1": { reserveTokens: 127_000 } } } });
+test("switching Off allows automatic Pocket compaction and re-enable does not reload the old ACP epoch", { skip, timeout: 30_000 }, async t => {
     const id = await h.newSession(app);
     await say(app, id, "read A"); await say(app, id, "fold A");
     assert.equal(saved(dataDir, id).value.blocks.length, 1);
+    const window = app.models.getModel("faux", "faux-1").contextWindow;
+    smallRecentWindow(t, window - 1_000);
     const nativeBefore = trace.native;
     await withApi(app, async (api) => {
         await api(`session/${id}`, { enabled: false, offBehavior: "restore-history" });
