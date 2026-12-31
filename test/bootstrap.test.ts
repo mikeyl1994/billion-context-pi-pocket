@@ -48,6 +48,8 @@ function scriptedModel() {
             return faux.fauxAssistantMessage([], { stopReason: "error", errorMessage: "prompt is too long: maximum context length exceeded" });
         }
         const call = (name: string, args: any) => faux.fauxAssistantMessage([faux.fauxToolCall(name, args)], { stopReason: "toolUse" });
+        const spawn = role === "user" && /spawn agent (\w+)/.exec(text);
+        if (spawn) return call("subagent", { action: "spawn", name: spawn[1], message: "Report when ready." });
         if (role === "user" && text.includes("force-compress")) {
             return call("compress", { content: [{ startId: "m00001", endId: "m00001", summary: "MUST_NOT_CREATE_A_NEW_BLOCK" }] });
         }
@@ -409,6 +411,56 @@ function smallRecentWindow(t: TestContext, reserveTokens = 2_000, keepRecentToke
     t.after(() => { settings.getSettings = getSettings; });
     return (tokens: number) => { keepRecentTokens = tokens; };
 }
+
+test("Use in subagents applies only at spawn; an excluded agent gets Pocket threshold compaction", { skip, timeout: 30_000 }, async t => {
+    const { SubagentsDoc } = await import(join(pocketDir!, "src/server/docs.ts"));
+    const id = await h.newSession(app);
+    const owner = h.owner(app);
+    const module = ENTRY.slice(0, -3);
+    const { values } = app.extensionSettings(owner, module);
+    const spawn = async (name: string) => {
+        await say(app, id, `spawn agent ${name}`);
+        await h.until(async () => (await h.modelTexts(app, id)).some((text: string) => text.includes(`[subagent ${name} answered`))
+            && !app.isBusy(id), `${name} reported back`);
+        const state = await app.harness.snapshot(SubagentsDoc, id, h.context);
+        return app.harness.conversation(state.agents[name].conversationId, h.context);
+    };
+    const ask = async (agent: any, text: string) => {
+        await (await agent.submit({ type: "input", content: text }, h.context)).wait(h.context);
+        return trace.messages;
+    };
+    const tools = ["compress", "decompress", "search_context", "acp_status", "acp_cache"];
+    const checkRequest = (messages: readonly any[], enabled: boolean) => {
+        const offered = messages.flatMap(m => (m.toolsAdded ?? []).map((tool: any) => tool.name));
+        assert.ok(offered.includes("read"), "the request has ordinary Pocket tools");
+        for (const name of tools) assert.equal(offered.includes(name), enabled, name);
+        const prompt = textOf(messages);
+        if (enabled) assert.match(prompt, /ACP context management/);
+        else assert.doesNotMatch(prompt, /ACP context management|Billion context|<acp\b|acp_status|search_context|\bm\d{5}\b/i);
+    };
+    const first = await spawn("first");
+    checkRequest(await ask(first, "ready?"), true);
+    // On older Pocket servers there is no rule to opt out. They still offer the tools and prompt above.
+    if (values.subagents === undefined) return;
+    assert.equal(values.subagents, "on");
+    const set = (value: string) => app.setExtensionSettings(owner, module, { subagents: value });
+    t.after(() => set("on"));
+    set("off");
+    await say(app, id, "read A"); await say(app, id, "fold A");
+    assert.equal(saved(dataDir, id).value.blocks.length, 1, "the parent still compresses");
+    checkRequest(await ask(first, "continue"), true);
+    const next = await spawn("next");
+    checkRequest(await ask(next, "read A"), false);
+    const window = app.models.getModel("faux", "faux-1").contextWindow;
+    smallRecentWindow(t, window - 1_000);
+    const before = trace.native;
+    const messages = await ask(next, "threshold input ".repeat(400));
+    checkRequest(messages, false);
+    assert.match(textOf(messages), pocketSummary(before + 1));
+    assert.deepEqual((await compactionsIn(next)).map((entry: any) => entry.data.reason), ["threshold"]);
+    set("on");
+    checkRequest(await ask(next, "continue"), false);
+});
 
 function unreadableReceipt(t: TestContext, id: number) {
     const folder = join(dataDir, "billion-context-pi-pocket-runtime/contexts/compactions", String(id));

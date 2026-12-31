@@ -73,6 +73,12 @@ Both off modes let Pocket compact normally.
 
 If the program is missing or damaged, you can still switch the chat off and choose Restore original history. Recovery must not trap you behind a disabled switch.
 
+## Use Billion Context in the main chat only
+
+In **Menu → Extensions → Billion context**, set **Use in subagents** to **Off**. The main chat keeps Billion Context. New subagents use Pocket's normal compaction and receive no Billion Context tools or instructions.
+
+The default is **On**. Changing this setting does not affect existing subagents or linked sessions. On older Pocket servers without this option, subagents keep using Billion Context as before.
+
 ## Keep more chat history
 
 In **Menu → Extensions → Billion context**, set **Context kept before compressing**:
